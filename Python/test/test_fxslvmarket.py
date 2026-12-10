@@ -213,10 +213,9 @@ class FxPairMarketTest(unittest.TestCase):
                             k = moneyness * section.forward()
                             self.assertAlmostEqual(m.marketVol(expiry, k), section.volByStrike(k), delta=1e-10)
 
-    @unittest.expectedFailure
     def testCostFlatDynamicsCalibratesShortTenors(self):
-        """Known failure of the C++: on these quotes the flat-dynamics cost model doesn't calibrate
-        at the 1W and 1M pillars ("root not bracketed"); SABR and polynomial do."""
+        """The flat-dynamics cost model calibrates at every pillar, the 1W and 1M ones included
+        (it used to fail there, "root not bracketed", from wrong roots of its quartic)."""
         m = market("EURUSD", ql.FxVolSurfaceConfig(ql.FxSmileModel.CostFlatDynamics))
         for section in m.volSurface().pillarSmileSections():
             self.assertLess(section.calibrationError(), 50e-4)
@@ -349,6 +348,158 @@ class FxPairMarketTest(unittest.TestCase):
                                tt.tradingTime(ql.Date(8, 1, 2024)), places=14)
         d = ql.Date(2, 7, 2024)
         self.assertAlmostEqual(m.tradingTimeDomesticCurve().discount(d), m.domesticCurve().discount(d), places=14)
+
+
+class FxMarketChangeTest(unittest.TestCase):
+    """Market changes and the surface dynamics' global form (test-suite/fxlocalvol.cpp)."""
+
+    def setUp(self):
+        ql.Settings.instance().evaluationDate = TODAY
+
+    def tearDown(self):
+        ql.Settings.instance().evaluationDate = ql.Date()
+
+    def testChangesMeasureWhatTheyApply(self):
+        m = market("EURUSD")
+        changes = ql.fxBucketedChanges(m, ql.FxStickyDeltaDynamics())
+        self.assertEqual(len(changes), 3 + 5 * len(TENORS) + 2)
+        self.assertEqual([c.name() for c in changes[:4]], ["decay", "roll-down", "spot (sticky delta)", "1W ATM"])
+        self.assertFalse(changes[0].isDifferentiable())
+        self.assertFalse(changes[1].isDifferentiable())
+        for c in changes[2:]:
+            size = 3.7 * c.step()
+            self.assertAlmostEqual(c.measured(m, c.applied(m, size)), size, delta=1e-12)
+        roll = ql.FxRollChange()
+        self.assertEqual(roll.applied(m, 1.0).asOf(), ql.Date(3, ql.January, 2024))
+        self.assertEqual(roll.measured(m, roll.applied(m, 1.0)), 1.0)
+        # the decay, then the roll-down from the same market, make the roll
+        decayed = ql.FxDecayChange().applied(m, 1.0)
+        self.assertEqual(decayed.asOf(), roll.applied(m, 1.0).asOf())
+        rollDown = ql.FxRollDownChange(m)
+        self.assertEqual(rollDown.measured(decayed, decayed), 1.0)
+        walked, rolled, again = rollDown.applied(decayed, 1.0), roll.applied(m, 1.0), m.decayed(decayed.asOf())
+        self.assertEqual(list(walked.quotes().atms), list(rolled.quotes().atms))
+        self.assertEqual(list(again.quotes().atms), list(decayed.quotes().atms))
+        rate = ql.FxRateChange(ql.FxRateChange.Foreign)
+        self.assertEqual(rate.curve(), ql.FxRateChange.Foreign)
+        self.assertEqual(rate.name(), "foreign rate")
+        names = [c.name() for c in ql.fxStandardChanges(m, ql.FxStickyStrikeDynamics())]
+        self.assertEqual(names, ["decay", "roll-down", "spot (sticky strike)", "parallel ATM", "risk reversals", "butterflies",
+                                 "domestic rate", "foreign rate"])
+
+    def testSurfaceDynamicsMoveTheMarket(self):
+        m = market("EURUSD")
+        sticky = ql.FxStickyDeltaDynamics()
+        self.assertEqual(sticky.name(), "sticky delta")
+        moved = sticky.marketAfter(m, 1.1 * m.spot())
+        self.assertAlmostEqual(moved.spot(), 1.1 * m.spot(), delta=1e-15)
+        self.assertEqual(list(moved.quotes().atms), list(m.quotes().atms))
+        # sticky strike holds the vols at fixed strikes, up to SABR's fit: 1% of sticky delta's move
+        expiry = m.pillars()[2]
+        k, h = 0.98 * m.forward(expiry), 1e-3
+        strike = ql.FxStickyStrikeDynamics()
+        for x in (h, -h):
+            vol = m.marketVol(expiry, k)
+            byStrike = strike.marketAfter(m, m.spot() * (1 + x)).marketVol(expiry, k) - vol
+            byDelta = sticky.marketAfter(m, m.spot() * (1 + x)).marketVol(expiry, k) - vol
+            self.assertGreater(abs(byDelta), 1e-4)
+            self.assertLess(abs(byStrike), 0.02 * abs(byDelta))
+        spot = ql.FxSpotChange(strike)
+        self.assertEqual(spot.name(), "spot (sticky strike)")
+        self.assertEqual(spot.dynamics().name(), "sticky strike")
+
+
+class FxRiskEngineTest(unittest.TestCase):
+    """Greeks as derivatives along market changes (test-suite/fxlocalvol.cpp)."""
+
+    def setUp(self):
+        ql.Settings.instance().evaluationDate = TODAY
+
+    def tearDown(self):
+        ql.Settings.instance().evaluationDate = ql.Date()
+
+    def testAnalyticAgreesWithBumping(self):
+        m = market("EURUSD")
+        expiry = m.pillars()[4]
+        k = m.forward(expiry)
+        changes = ql.fxStandardChanges(m, ql.FxStickyDeltaDynamics())
+        pricer = ql.FxBlackVanillaPricer(ql.Option.Call, k, expiry, 1.0e6)
+        names = [c.name() for c in changes]
+        cross = ql.fxVanillaCrossTerms(names)
+        self.assertEqual([tuple(p) for p in cross], [(2, 3), (3, 2)])
+        a = ql.FxRiskEngine(m, changes).sensitivities(pricer, cross)
+        b = ql.FxRiskEngine(m, changes, ql.FxRiskEngine.Bumped).sensitivities(pricer, cross)
+        self.assertEqual(list(a.names), names)
+        self.assertEqual(a.find("parallel ATM"), 3)
+        self.assertIsNone(a.find("no such change"))
+        self.assertAlmostEqual(a.value, pricer.value(m), delta=1e-8 * a.value)
+        for i in range(len(changes)):
+            self.assertAlmostEqual(a.first[i], b.first[i], delta=1e-4 * abs(b.first[i]) + 1e-3)
+        self.assertAlmostEqual(a.second[2][3], b.second[2][3], delta=1e-3 * abs(b.second[2][3]))
+
+        greeks = ql.fxVanillaGreeks(a, m, expiry)
+        self.assertAlmostEqual(greeks.vega, 0.01 * a.first[3], delta=1e-12 * abs(greeks.vega))
+        self.assertAlmostEqual(greeks.spotDelta, a.first[2] / m.spot(), delta=1e-9 * abs(greeks.spotDelta))
+        # held quotes: moving spot and vol commute, so navva is vanna in other units
+        self.assertAlmostEqual(greeks.navva, 0.01 * m.spot() * greeks.vanna, delta=1e-3 * abs(greeks.navva))
+        # the decay and roll-down are in the changes, so theta is too, split; without them, None
+        self.assertEqual(greeks.theta, greeks.thetaDecay + greeks.thetaRollDown)
+        self.assertEqual(greeks.thetaDecay, a.first[0])
+        self.assertLess(greeks.thetaDecay, 0.0)
+        noRoll = ql.FxRiskEngine(m, changes[2:]).sensitivities(pricer)
+        self.assertIsNone(ql.fxVanillaGreeks(noRoll, m, expiry).theta)
+        self.assertIsNone(ql.fxVanillaGreeks(noRoll, m, expiry).vanna)
+
+    def testLocalVolPricers(self):
+        m = market("EURUSD")
+        expiry = m.pillars()[4]
+        k = m.forward(expiry)
+        option = ql.VanillaOption(ql.PlainVanillaPayoff(ql.Option.Put, k), ql.EuropeanExercise(expiry))
+        black = ql.FxBlackVanillaPricer(option).value(m)
+        lv = ql.FxLocalVolVanillaPricer(option, m, 1.0e6, 50, 100).value(m)
+        frozen = ql.FxFrozenLocalVolVanillaPricer(option, m, 1.0e6, 50, 100).value(m)
+        self.assertAlmostEqual(lv, black, delta=5e-3 * black)
+        self.assertAlmostEqual(frozen, black, delta=5e-3 * black)
+        changes = [ql.FxSpotChange(ql.FxStickyDeltaDynamics())]
+        with self.assertRaises(RuntimeError):
+            ql.FxRiskEngine(m, changes, ql.FxRiskEngine.Analytic).sensitivities(
+                ql.FxLocalVolVanillaPricer(option, m))
+
+
+class FxPnlExplainTest(unittest.TestCase):
+    """The P&L explain along market changes (test-suite/fxlocalvol.cpp)."""
+
+    def setUp(self):
+        ql.Settings.instance().evaluationDate = TODAY
+
+    def tearDown(self):
+        ql.Settings.instance().evaluationDate = ql.Date()
+
+    def testExplainAddsUp(self):
+        m = market("EURUSD")
+        expiry = m.pillars()[4]
+        pricer = ql.FxBlackVanillaPricer(ql.Option.Call, m.forward(expiry), expiry, 1.0e6)
+        engine = ql.FxRiskEngine(m, ql.fxBucketedChanges(m, ql.FxStickyDeltaDynamics()))
+        rolled = ql.FxRollChange().applied(m, 1.0)
+        ql.Settings.instance().evaluationDate = rolled.asOf()
+        nextMarket = ql.FxSpotChange(ql.FxStickyDeltaDynamics()).applied(rolled, 0.003)
+        ql.Settings.instance().evaluationDate = TODAY
+        e = ql.fxPnlExplain(engine, pricer, nextMarket)
+        self.assertEqual(list(e.names)[:3], ["decay", "roll-down", "spot (sticky delta)"])
+        self.assertEqual(e.sizes[0], 1.0)
+        self.assertEqual(e.sizes[1], 1.0)
+        self.assertAlmostEqual(e.sizes[2], 0.003, delta=1e-12)
+        self.assertAlmostEqual(e.explained() + e.residual(), e.total(), delta=1e-8)
+        self.assertLess(abs(e.residual()), 0.02 * abs(e.total()))
+        self.assertLess(abs(e.unspannedResidual()), 1e-6 * abs(e.total()))
+        spotCross = ql.fxSpotCrossTerms(engine)
+        self.assertEqual(tuple(spotCross[0]), (2, 3))
+        self.assertEqual(ql.Settings.instance().evaluationDate, TODAY)
+        # the quotes' lines summed by kind, for display
+        byKind = ql.fxPnlExplainByKind(e)
+        self.assertEqual(list(byKind.names)[3:6], ["ATM", "risk reversals", "butterflies"])
+        self.assertAlmostEqual(byKind.explained(), e.explained(), delta=1e-8)
+        self.assertEqual(byKind.total(), e.total())
 
 
 if __name__ == "__main__":

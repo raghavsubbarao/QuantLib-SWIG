@@ -47,7 +47,6 @@
 #include <ql/experimental/fxslv/smilesections/fxsmilesectionbydelta.hpp>
 #include <ql/experimental/fxslv/smilesections/fxcostsmilesection.hpp>
 #include <ql/experimental/fxslv/smilesections/fxsmilesectionfactory.hpp>
-#include <ql/experimental/fxslv/smilesections/fxsmiledynamics.hpp>
 #include <ql/experimental/fxslv/smilesections/fxstickydeltasolver.hpp>
 
 using QuantLib::FxSettleConvention;
@@ -64,12 +63,6 @@ using QuantLib::FxForwardGreeks;
 using QuantLib::FxForwardChanges;
 using QuantLib::fxForwardPnl;
 using QuantLib::FxStickyExpectedChanges;
-using QuantLib::FxSmileDynamics;
-using QuantLib::FxStickyStrikeDynamics;
-using QuantLib::FxStickyDeltaDynamics;
-using QuantLib::FxSkewStickinessDynamics;
-using QuantLib::FxModelImpliedDynamics;
-using QuantLib::fxSkewStickinessRatio;
 using QuantLib::FxSmileSectionByStrike;
 using QuantLib::FxPolynomialSmileSection;
 using QuantLib::FxSabrSmileSection;
@@ -384,14 +377,6 @@ class FxSmileSection : public SmileSection {
             return self->fwdBlackGreeks(*payoff, forwardPremium, notional,
                                         notionalInForeignCurrency);
         }
-        //! The model's greeks, with its smile dynamics; Black by default.
-        FxForwardGreeks fwdGreeks(const ext::shared_ptr<PlainVanillaPayoff>& payoff,
-                                  bool forwardPremium = true,
-                                  Real notional = 1.0,
-                                  bool notionalInForeignCurrency = true) const {
-            QL_REQUIRE(payoff, "no payoff given");
-            return self->fwdGreeks(*payoff, forwardPremium, notional, notionalInForeignCurrency);
-        }
         //! E[d rho(K) | df] / df the model implies (gammaCost: for premium-adjusted sticky costs).
         Real impliedVolForwardSensitivity(Rate strike, doubleOrNull gammaCost = Null<Real>()) const {
             return self->impliedVolForwardSensitivity(strike, gammaCost);
@@ -543,17 +528,6 @@ class FxCostSmileSectionStickyDelta : public FxCostSmileSection {
     FxForwardChanges unconditionalChanges(Real gammaCost, bool bartlettAdj = false) const;
     FxForwardChanges conditionalChanges(Real df, Real gammaCost, bool bartlettAdj = false) const;
     %extend {
-        //! Slope greeks, or Bartlett greeks if bartlettAdj (gammaCost needed if premium-adjusted).
-        FxForwardGreeks fwdGreeks(const ext::shared_ptr<PlainVanillaPayoff>& payoff,
-                                  bool forwardPremium = true,
-                                  Real notional = 1.0,
-                                  bool notionalInForeignCurrency = true,
-                                  bool bartlettAdj = false,
-                                  doubleOrNull gammaCost = Null<Real>()) const {
-            QL_REQUIRE(payoff, "no payoff given");
-            return self->fwdGreeks(*payoff, forwardPremium, notional, notionalInForeignCurrency,
-                                   bartlettAdj, gammaCost);
-        }
         //! Total vol range, in units of the reference total vol, over which the smile is solved.
         static Real smileRange() { return FxCostSmileSectionStickyDelta::smileRange; }
     }
@@ -565,64 +539,6 @@ class FxCostSmileSectionStickyDeltaConvex : public FxCostSmileSectionStickyDelta
     FX_COST_SECTION_CONSTRUCTORS(FxCostSmileSectionStickyDeltaConvex)
 };
 
-// ---------------------------------------------------------------------------
-// Smile dynamics and Bartlett greeks
-// ---------------------------------------------------------------------------
-
-/* How the smile moves with the forward: d rho(K) = alpha(K) df + kappa(K) df^2 + eps_b. */
-%shared_ptr(FxSmileDynamics)
-class FxSmileDynamics {
-  private:
-    FxSmileDynamics();
-  public:
-    Real volForwardSensitivity(const FxSmileSection& section, Rate strike) const;
-    Real volForwardConvexity(const FxSmileSection& section, Rate strike) const;
-};
-
-%shared_ptr(FxStickyStrikeDynamics)
-class FxStickyStrikeDynamics : public FxSmileDynamics {
-  public:
-    FxStickyStrikeDynamics();
-};
-
-%shared_ptr(FxStickyDeltaDynamics)
-class FxStickyDeltaDynamics : public FxSmileDynamics {
-  public:
-    explicit FxStickyDeltaDynamics(bool convexity = false);
-    bool convexity() const;
-};
-
-%shared_ptr(FxSkewStickinessDynamics)
-class FxSkewStickinessDynamics : public FxSmileDynamics {
-  public:
-    explicit FxSkewStickinessDynamics(Real ratio);
-    Real ratio() const;
-};
-
-%shared_ptr(FxModelImpliedDynamics)
-class FxModelImpliedDynamics : public FxSmileDynamics {
-  public:
-    explicit FxModelImpliedDynamics(doubleOrNull gammaCost = Null<Real>());
-    doubleOrNull gammaCost() const;
-};
-
-%inline %{
-    //! Black greeks with the dynamics' forward-correlated vol move in delta and gamma.
-    FxForwardGreeks fxBartlettGreeks(const ext::shared_ptr<FxSmileSection>& section,
-                                     const ext::shared_ptr<PlainVanillaPayoff>& payoff,
-                                     const ext::shared_ptr<FxSmileDynamics>& dynamics,
-                                     bool forwardPremium = true,
-                                     Real notional = 1.0,
-                                     bool notionalInForeignCurrency = true) {
-        QL_REQUIRE(section, "no smile section given");
-        QL_REQUIRE(payoff, "no payoff given");
-        QL_REQUIRE(dynamics, "no smile dynamics given");
-        return QuantLib::fxBartlettGreeks(*section, *payoff, *dynamics, forwardPremium, notional,
-                                          notionalInForeignCurrency);
-    }
-%}
-
-Real fxSkewStickinessRatio(const FxSmileSection& section, const FxSmileDynamics& dynamics);
 
 
 enum class FxSmileModel {
